@@ -14,12 +14,5 @@ actual:
 ynab:
   encrypted_access_token: your_encrypted_ynab_token
   budget_name: Your Budget Name in YNAB (Usually "My Budget" by default)
-institutions:
-  - name: fidelity
-    auth:
-      username: your_username
-      encrypted_password: your_encrypted_password
 account_mappings:
-  Your Account Name in Fidelity: Your Account Name in YNAB or Actual
-  Your Second Account: Your Second Account in YNAB or Actual
-  ACT-12345678-90ab-cdef-0123-456789abcdef: Your Third Account in YNAB or Actual
+  ACT-12345678-90ab-cdef-0123-456789abcdef: Your Account Name in YNAB or Actual
