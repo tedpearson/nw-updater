@@ -1,8 +1,6 @@
 module github.com/tedpearson/nw-updater/v2
 
-go 1.26
-
-toolchain go1.26.0
+go 1.27.5
 
 require (
 	github.com/Luzifer/go-openssl/v4 v4.2.4
