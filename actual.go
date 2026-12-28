@@ -2,33 +2,37 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"net/url"
 	. "nw-updater/common"
 	"nw-updater/crypto"
+	"os"
+	"os/exec"
+	"strings"
 	"time"
 )
 
-// ActualBudgetConfig holds the configuration for the Actual Budget API.
+// actualCommand is the official Actual Budget cli, from the @actual-app/cli npm package.
+const actualCommand = "actual"
+
+// actualTimeout limits how long a single cli command can take.
+const actualTimeout = 5 * time.Minute
+
+// ActualBudgetConfig holds the configuration for connecting to the Actual Budget server.
 type ActualBudgetConfig struct {
 	EncryptedApiKey string `yaml:"encrypted_api_key"`
-	ApiUrl          string `yaml:"api_url"`
+	ServerUrl       string `yaml:"server_url"`
 	SyncId          string `yaml:"sync_id"`
 }
 
-// ActualBudget is used to interact with the Actual Budget Http api.
+// ActualBudget is used to interact with Actual Budget through its cli.
 type ActualBudget struct {
-	ApiKey string
+	ApiKey  string
+	DataDir string
 	ActualBudgetConfig
-}
-
-// ABAccounts holds the JSON response from the Actual Budget accounts endpoint
-type ABAccounts struct {
-	Data []ABAccount `json:"data"`
 }
 
 // ABAccount is the JSON representation of an Actual Budget account
@@ -37,24 +41,11 @@ type ABAccount struct {
 	Name      string `json:"name"`
 	OffBudget bool   `json:"offbudget"`
 	Closed    bool   `json:"closed"`
-}
-
-// ABBalance holds the JSON response from the Actual Budget account balance endpoint
-type ABBalance struct {
-	Data int64 `json:"data"`
-}
-
-// ABTransactionRequest is the JSON request body for creating a transaction in Actual Budget
-type ABTransactionRequest struct {
-	LearnCategories bool          `json:"learnCategories"`
-	RunTransfers    bool          `json:"runTransfers"`
-	Transaction     ABTransaction `json:"transaction"`
+	Balance   int64  `json:"balance"`
 }
 
 // ABTransaction is the JSON representation of a transaction in Actual Budget
 type ABTransaction struct {
-	Account   string `json:"account"`
-	Category  string `json:"category"`
 	Amount    int64  `json:"amount"`
 	PayeeName string `json:"payee_name"`
 	Date      string `json:"date"`
@@ -62,26 +53,45 @@ type ABTransaction struct {
 	Notes     string `json:"notes"`
 }
 
-func NewActualBudget(config ActualBudgetConfig, decryptor crypto.OpenSslDecryptor) ActualBudget {
-	return ActualBudget{
-		ApiKey:             decryptor.Decrypt(config.EncryptedApiKey),
+// NewActualBudget creates an ActualBudget with a new, empty data directory for the cli's copy of the budget.
+// The directory isn't reused between runs because an api key stops working once the copy is a week old:
+// https://github.com/actualbudget/actual/issues/10062. Call Close to remove it.
+func NewActualBudget(config ActualBudgetConfig, decryptor crypto.OpenSslDecryptor) (*ActualBudget, error) {
+	if config.ServerUrl == "" || config.SyncId == "" || config.EncryptedApiKey == "" {
+		return nil, errors.New("invalid config file: actual needs server_url, sync_id and encrypted_api_key")
+	}
+	apiKey := decryptor.Decrypt(config.EncryptedApiKey)
+	dataDir, err := os.MkdirTemp("", "nw-updater-actual-")
+	if err != nil {
+		return nil, fmt.Errorf("error creating actual data dir: %w", err)
+	}
+	return &ActualBudget{
+		ApiKey:             apiKey,
+		DataDir:            dataDir,
 		ActualBudgetConfig: config,
+	}, nil
+}
+
+// Close removes the data directory.
+func (a *ActualBudget) Close() {
+	if err := os.RemoveAll(a.DataDir); err != nil {
+		fmt.Printf("Error removing actual data dir: %s\n", err)
 	}
 }
 
-// UpdateBalances takes a map of Actual account ids to SimpleFin account structs and creates
+// UpdateBalances takes a map of Actual account names to balances and creates
 // adjustment transactions in those accounts to make the account balances match.
-func (a ActualBudget) UpdateBalances(balances map[string]AccountBalance) error {
+// If dryRun is true, it only prints the adjustments.
+func (a *ActualBudget) UpdateBalances(balances map[string]AccountBalance, dryRun bool) error {
 	fmt.Println("Getting accounts from Actual Budget...")
 	accounts, err := a.GetAccounts()
 	if err != nil {
 		return err
 	}
-	// update balances
-	fmt.Println("Getting and updating balances in Actual Budget...")
+	fmt.Println("Updating balances in Actual Budget...")
 	for _, account := range accounts {
 		if balance, ok := balances[account.Name]; ok {
-			err = a.updateBalance(account, balance)
+			err = a.updateBalance(account, balance, dryRun)
 			if err != nil {
 				return err
 			}
@@ -90,104 +100,92 @@ func (a ActualBudget) UpdateBalances(balances map[string]AccountBalance) error {
 	return nil
 }
 
-// updateBalance updates the balance of an Actual account to match the provided SimpleFin account balance
-// as of the balance date.
-func (a ActualBudget) updateBalance(account ABAccount, balance AccountBalance) error {
-	balanceUrl, err := url.JoinPath(a.ApiUrl, "budgets", a.SyncId, "accounts", account.Id, "balance")
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequest("GET", balanceUrl, nil)
-	if err != nil {
-		return fmt.Errorf("error creating balance request: %w", err)
-	}
-	req.Header.Set("x-api-key", a.ApiKey)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("error getting balance for account '%s': %w", account.Name, err)
-	}
-	defer resp.Body.Close()
-	balanceJson := new(ABBalance)
-	reader := resp.Body.(io.Reader)
-	decoder := json.NewDecoder(reader)
-	err = decoder.Decode(balanceJson)
-	if err != nil {
-		return fmt.Errorf("error decoding balance response: %w", err)
-	}
+// updateBalance updates the balance of an Actual account to match the provided balance as of the balance date.
+func (a *ActualBudget) updateBalance(account ABAccount, balance AccountBalance, dryRun bool) error {
 	newBalance := balance.Balance
-	if balanceJson.Data == newBalance {
+	if account.Balance == newBalance {
 		fmt.Printf("Account balance has not changed for '%s': ($%.2f)\n", account.Name, float64(newBalance)/100.0)
 		return nil
 	}
 	// balances differ
-	payee := "Market Changes"
-	memo := "Entered automatically by nw-updater"
-	difference := newBalance - balanceJson.Data
+	difference := newBalance - account.Balance
 	transactionDate := balance.BalanceDate.Format(time.DateOnly)
-
-	transaction := ABTransactionRequest{
-		LearnCategories: false,
-		RunTransfers:    false,
-		Transaction: ABTransaction{
-			Account:   account.Id,
+	verb := "Would update"
+	if !dryRun {
+		verb = "Updated"
+		transactions, err := json.Marshal([]ABTransaction{{
 			Amount:    difference,
-			PayeeName: payee,
+			PayeeName: "Market Changes",
 			Date:      transactionDate,
 			Cleared:   true,
-			Notes:     memo,
-		},
+			Notes:     "Entered automatically by nw-updater",
+		}})
+		if err != nil {
+			return fmt.Errorf("error encoding transaction: %w", err)
+		}
+		_, err = a.run("transactions", "add", "--account", account.Id, "--data", string(transactions))
+		if err != nil {
+			return fmt.Errorf("error creating transaction for account '%s': %w", account.Name, err)
+		}
 	}
-	buffer := new(bytes.Buffer)
-	err = json.NewEncoder(buffer).Encode(transaction)
-	if err != nil {
-		return fmt.Errorf("error encoding transaction: %w", err)
-	}
-	transactionUrl, err := url.JoinPath(a.ApiUrl, "budgets", a.SyncId, "accounts", account.Id, "transactions")
-	if err != nil {
-		return err
-	}
-
-	req, err = http.NewRequest("POST", transactionUrl, buffer)
-	if err != nil {
-		return fmt.Errorf("error creating transaction request: %w", err)
-	}
-	req.Header.Set("x-api-key", a.ApiKey)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("error creating transaction: %w", err)
-	}
-	defer resp.Body.Close()
 	sign := "+"
 	if difference < 0 {
 		sign = "-"
 	}
-	fmt.Printf("Updated '%s' to $%.2f as of %s ($%s%.2f)\n",
+	fmt.Printf("%s '%s' to $%.2f as of %s ($%s%.2f)\n", verb,
 		account.Name, float64(newBalance)/100.0, transactionDate, sign, math.Abs(float64(difference))/100.0)
 	return nil
 }
 
-// GetAccounts returns a list of all accounts in the budget.
-func (a ActualBudget) GetAccounts() ([]ABAccount, error) {
-	// get accounts
-	accountsUrl, err := url.JoinPath(a.ApiUrl, "budgets", a.SyncId, "accounts")
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequest("GET", accountsUrl, nil)
-	if err != nil {
-		return nil, fmt.Errorf("error making account request: %w", err)
-	}
-	req.Header.Set("x-api-key", a.ApiKey)
-	req.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+// GetAccounts returns a list of all open accounts in the budget, with their balances.
+func (a *ActualBudget) GetAccounts() ([]ABAccount, error) {
+	output, err := a.run("accounts", "list")
 	if err != nil {
 		return nil, fmt.Errorf("error getting accounts: %w", err)
 	}
-	defer resp.Body.Close()
-	accounts := new(ABAccounts)
-	reader := resp.Body.(io.Reader)
-	decoder := json.NewDecoder(reader)
-	err = decoder.Decode(accounts)
-	return accounts.Data, nil
+	var accounts []ABAccount
+	err = json.Unmarshal(output, &accounts)
+	if err != nil {
+		return nil, fmt.Errorf("error decoding accounts: %w", err)
+	}
+	return accounts, nil
+}
+
+// run runs an Actual cli command and returns its stdout.
+func (a *ActualBudget) run(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), actualTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, actualCommand, args...)
+	// the cli looks for config files from the working directory up, so don't run it from ours
+	cmd.Dir = a.DataDir
+	cmd.Env = a.environment()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		if ctx.Err() != nil {
+			// say that it timed out, instead of "signal: killed"
+			err = ctx.Err()
+		}
+		return nil, fmt.Errorf("actual %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// environment returns the environment for the cli. The api key is passed here to keep it out of the process list.
+// Inherited ACTUAL_ variables are dropped, since some of them take priority over the ones set here.
+func (a *ActualBudget) environment() []string {
+	var env []string
+	for _, variable := range os.Environ() {
+		if !strings.HasPrefix(variable, "ACTUAL_") {
+			env = append(env, variable)
+		}
+	}
+	return append(env,
+		"ACTUAL_SERVER_URL="+a.ServerUrl,
+		"ACTUAL_SYNC_ID="+a.SyncId,
+		"ACTUAL_SESSION_TOKEN="+a.ApiKey,
+		"ACTUAL_DATA_DIR="+a.DataDir,
+	)
 }

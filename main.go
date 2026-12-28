@@ -2,7 +2,8 @@
 nw-updater syncs investment account balances into [YNAB] or [Actual Budget].
 
 It fetches balances from [SimpleFin], maps them to accounts in the destination, then creates adjustment
-transactions there. Actual Budget is updated through the Actual HTTP API.
+transactions there. Actual Budget is updated through the [Actual CLI], which has to be
+installed as `actual`.
 
 Usage:
 
@@ -15,6 +16,9 @@ Flags:
 
 	--passphrase-file file
 		File containing passphrase used to decrypt encrypted values in the config file.
+
+	--dry-run
+		Print the balance updates without making them. Only applies when run without a command.
 
 Commands:
 
@@ -30,6 +34,7 @@ Commands:
 
 [YNAB]: https://www.ynab.com/
 [Actual Budget]: https://actualbudget.org/
+[Actual CLI]: https://actualbudget.org/docs/api/cli
 [SimpleFin]: https://beta-bridge.simplefin.org/
 */
 package main
@@ -57,6 +62,7 @@ func main() {
 	configFlag := flag.String("config", "config.yaml", "Config file")
 	passphraseFileFlag := flag.String("passphrase-file", ".passphrase",
 		"File containing passphrase to decrypt passwords in config file")
+	dryRunFlag := flag.Bool("dry-run", false, "Print the balance updates without making them")
 	flag.Parse()
 	// read config
 	file, err := os.ReadFile(*configFlag)
@@ -73,6 +79,10 @@ func main() {
 	decryptor := crypto.NewOpenSslDecryptor(*passphraseFileFlag)
 	args := flag.Args()
 	if len(args) > 0 {
+		if *dryRunFlag {
+			fmt.Println("--dry-run can't be used with a command")
+			os.Exit(2)
+		}
 		switch args[0] {
 		case "simplefin-auth":
 			err = SimpleFinAuthMain(args[1:], *config.SimpleFin)
@@ -82,7 +92,11 @@ func main() {
 			panic("unsupported command: " + args[0])
 		}
 	} else {
-		err = StandardMain(config, decryptor)
+		err = StandardMain(config, decryptor, *dryRunFlag)
+	}
+	if err != nil && *dryRunFlag {
+		fmt.Printf("Error: %s\n", err)
+		os.Exit(1)
 	}
 	if err != nil {
 		err = Email(config.EmailConfig, decryptor, err)
@@ -94,8 +108,8 @@ func main() {
 }
 
 // StandardMain is the main function responsible for updating balances, fetching from SimpleFin
-// and updating YNAB and/or Actual Budget.
-func StandardMain(config Config, decryptor crypto.OpenSslDecryptor) error {
+// and updating YNAB and/or Actual Budget. If dryRun is true, it only prints the updates.
+func StandardMain(config Config, decryptor crypto.OpenSslDecryptor, dryRun bool) error {
 	if config.SimpleFin == nil {
 		return fmt.Errorf("error, invalid config file: simplefin is not configured")
 	}
@@ -107,14 +121,18 @@ func StandardMain(config Config, decryptor crypto.OpenSslDecryptor) error {
 		return err
 	}
 	if config.ActualConfig != nil {
-		actualBudget := NewActualBudget(*config.ActualConfig, decryptor)
-		err := actualBudget.UpdateBalances(balances)
+		actualBudget, err := NewActualBudget(*config.ActualConfig, decryptor)
+		if err != nil {
+			return err
+		}
+		defer actualBudget.Close()
+		err = actualBudget.UpdateBalances(balances, dryRun)
 		if err != nil {
 			return err
 		}
 	}
 	if config.YnabConfig != nil {
-		err := YnabUpdateBalances(balances, *config.YnabConfig, decryptor)
+		err := YnabUpdateBalances(balances, *config.YnabConfig, decryptor, dryRun)
 		if err != nil {
 			return fmt.Errorf("error updating ynab balances: %w", err)
 		}
@@ -133,6 +151,10 @@ func SimpleFinAuthMain(args []string, sf SimpleFin) error {
 // SimpleFinSetupMain runs the interactive setup process for SimpleFin.
 func SimpleFinSetupMain(config Config, configFile string, decryptor crypto.OpenSslDecryptor) error {
 	sf := *config.SimpleFin
-	ab := NewActualBudget(*config.ActualConfig, decryptor)
+	ab, err := NewActualBudget(*config.ActualConfig, decryptor)
+	if err != nil {
+		return err
+	}
+	defer ab.Close()
 	return Setup(sf, ab, config, configFile)
 }

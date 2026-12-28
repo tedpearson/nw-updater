@@ -25,7 +25,8 @@ type YnabConfig struct {
 
 // YnabUpdateBalances takes a map of YNAB account names to balances in cents as well as a config, and creates
 // adjustment transactions in those accounts to make the account balances match.
-func YnabUpdateBalances(balances map[string]AccountBalance, config YnabConfig, decryptor crypto.OpenSslDecryptor) error {
+// If dryRun is true, it only prints the adjustments.
+func YnabUpdateBalances(balances map[string]AccountBalance, config YnabConfig, decryptor crypto.OpenSslDecryptor, dryRun bool) error {
 	c := ynab.NewClient(decryptor.Decrypt(config.EncryptedAccessToken))
 	budgets, err := c.Budget().GetBudgets()
 	if err != nil {
@@ -43,7 +44,7 @@ func YnabUpdateBalances(balances map[string]AccountBalance, config YnabConfig, d
 		return fmt.Errorf("unable to get accounts: %w", err)
 	}
 	for accountName, accountBalance := range balances {
-		err := updateBalance(c, bId, accountName, accountBalance.Balance, results.Accounts)
+		err := updateBalance(c, bId, accountName, accountBalance.Balance, results.Accounts, dryRun)
 		if err != nil {
 			fmt.Printf("Unable to update balance for '%s': %v\n", accountName, err)
 		}
@@ -52,7 +53,7 @@ func YnabUpdateBalances(balances map[string]AccountBalance, config YnabConfig, d
 }
 
 // updateBalance Updates the balance in an individual YNAB account by creating an adjustment transaction
-func updateBalance(c ynab.ClientServicer, budgetId, accountName string, newBalance int64, accounts []*account.Account) error {
+func updateBalance(c ynab.ClientServicer, budgetId, accountName string, newBalance int64, accounts []*account.Account, dryRun bool) error {
 	accountIdx := slices.IndexFunc(accounts, func(a *account.Account) bool {
 		return a.Name == accountName
 	})
@@ -67,23 +68,27 @@ func updateBalance(c ynab.ClientServicer, budgetId, accountName string, newBalan
 	payee := "Market Changes"
 	memo := "Entered automatically by nw-updater"
 	difference := (newBalance * 10) - acct.Balance
-	_, err = c.Transaction().CreateTransaction(budgetId, transaction.PayloadTransaction{
-		AccountID: acct.ID,
-		Date:      api.Date{Time: time.Now()},
-		Amount:    difference,
-		Cleared:   transaction.ClearingStatusReconciled,
-		Approved:  true,
-		PayeeName: &payee,
-		Memo:      &memo,
-	})
-	if err != nil {
-		return fmt.Errorf("unable to create adjustment transaction on account '%s': %w", accountName, err)
+	verb := "Would update"
+	if !dryRun {
+		verb = "Updated"
+		_, err = c.Transaction().CreateTransaction(budgetId, transaction.PayloadTransaction{
+			AccountID: acct.ID,
+			Date:      api.Date{Time: time.Now()},
+			Amount:    difference,
+			Cleared:   transaction.ClearingStatusReconciled,
+			Approved:  true,
+			PayeeName: &payee,
+			Memo:      &memo,
+		})
+		if err != nil {
+			return fmt.Errorf("unable to create adjustment transaction on account '%s': %w", accountName, err)
+		}
 	}
 	sign := "+"
 	if difference < 0 {
 		sign = "-"
 	}
-	fmt.Printf("Updated '%s' to $%.2f ($%s%.2f)\n",
+	fmt.Printf("%s '%s' to $%.2f ($%s%.2f)\n", verb,
 		accountName, float64(newBalance)/100.0, sign, math.Abs(float64(difference))/1000.0)
 	return nil
 }

@@ -17,7 +17,7 @@ const SFMappingPattern = "ACT-[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\
 
 // Setup configures the mapping between SimpleFin accounts and Actual Budget accounts, and writes
 // that mapping to a file as well as to stdout.
-func Setup(sf SimpleFin, a ActualBudget, config Config, configFile string) error {
+func Setup(sf SimpleFin, a *ActualBudget, config Config, configFile string) error {
 	if !sf.IsAuthenticated() {
 		return fmt.Errorf("error getting access url, try `nw-updater simplefin-auth`")
 	}
