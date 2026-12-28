@@ -1,4 +1,4 @@
-module nw-updater
+module github.com/tedpearson/nw-updater/v2
 
 go 1.26
 

@@ -3,8 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	. "github.com/tedpearson/nw-updater/v2/common"
 	"math"
-	. "nw-updater/common"
 	"slices"
 	"time"
 
@@ -14,7 +14,7 @@ import (
 	"github.com/brunomvsouza/ynab.go/api/budget"
 	"github.com/brunomvsouza/ynab.go/api/transaction"
 
-	"nw-updater/crypto"
+	"github.com/tedpearson/nw-updater/v2/crypto"
 )
 
 // YnabConfig contains the information needed to update YNAB accounts.

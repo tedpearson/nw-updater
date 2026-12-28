@@ -6,7 +6,7 @@ import (
 
 	"gopkg.in/gomail.v2"
 
-	"nw-updater/crypto"
+	"github.com/tedpearson/nw-updater/v2/crypto"
 )
 
 type EmailConfig struct {

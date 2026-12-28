@@ -2,7 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	. "nw-updater/common"
+	. "github.com/tedpearson/nw-updater/v2/common"
 	"os"
 	"path/filepath"
 	"strings"

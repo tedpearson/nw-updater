@@ -20,6 +20,9 @@ Flags:
 	--dry-run
 		Print the balance updates without making them. Only applies when run without a command.
 
+	--version
+		Print the version and exit.
+
 Commands:
 
 	simplefin-auth
@@ -46,7 +49,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"nw-updater/crypto"
+	"github.com/tedpearson/nw-updater/v2/crypto"
 )
 
 // Config contains the fields read from the config.yaml file.
@@ -63,7 +66,12 @@ func main() {
 	passphraseFileFlag := flag.String("passphrase-file", ".passphrase",
 		"File containing passphrase to decrypt passwords in config file")
 	dryRunFlag := flag.Bool("dry-run", false, "Print the balance updates without making them")
+	versionFlag := flag.Bool("version", false, "Print the version and exit")
 	flag.Parse()
+	if *versionFlag {
+		fmt.Println(versionInfo())
+		return
+	}
 	// read config
 	file, err := os.ReadFile(*configFlag)
 	if err != nil {
