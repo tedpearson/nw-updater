@@ -17,7 +17,7 @@ func versionInfo() string {
 		case "vcs.revision":
 			version += "\ncommit: " + setting.Value
 		case "vcs.time":
-			version += "\ncommit time: " + setting.Value
+			version += "\ncommit date: " + setting.Value
 		}
 	}
 	return version
